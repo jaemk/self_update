@@ -8,6 +8,12 @@
 
 ### Removed
 
+## [1.3.4]
+Dependency update over `1.3.3`. No migration needed.
+
+### Changed
+- Bump `zipsign-api` to 0.3, which carries the fix for the RustSec advisory in 0.2.x.
+
 ## [1.3.3]
 Bug fix over `1.3.2`. No migration needed.
 
