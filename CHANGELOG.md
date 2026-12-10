@@ -3,6 +3,9 @@
 ## [unreleased]
 
 ### Added
+- `max_download_size(bytes)` on every `Update` builder (sync and async). It forwards the cap to
+  the release asset download, and to the sums file download of `checksum_from_asset`. Before, only
+  a hand-built `Download` could set one, so an update had no bound on the bytes it streamed.
 
 ### Changed
 

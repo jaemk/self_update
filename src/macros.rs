@@ -282,6 +282,9 @@ macro_rules! impl_update_config_accessors {
             fn progress_callback(&self) -> Option<std::sync::Arc<crate::DynProgressFn>> {
                 self.common.progress_callback.as_ref().map(|c| c.0.clone())
             }
+            fn max_download_size(&self) -> Option<u64> {
+                self.common.max_download_size
+            }
             fn verify_callback(&self) -> Option<std::sync::Arc<crate::DynVerifyFn>> {
                 self.common.verify.as_ref().map(|c| c.0.clone())
             }
@@ -953,6 +956,17 @@ macro_rules! impl_common_builder_setters {
         ) -> &mut Self {
             self.common.progress_callback =
                 Some(crate::ProgressCallback(std::sync::Arc::new(callback)));
+            self
+        }
+
+        /// Cap the bytes each download of this update may stream (the release asset, and the
+        /// sums file of `checksum_from_asset`). A body that runs past `max_bytes` fails the
+        /// update instead of filling the disk; see
+        /// [`Download::max_download_size`](crate::Download::max_download_size). Defaults to no
+        /// cap. Set it to the asset's known size when a trusted source (e.g. a signed manifest)
+        /// states one.
+        pub fn max_download_size(&mut self, max_bytes: u64) -> &mut Self {
+            self.common.max_download_size = Some(max_bytes);
             self
         }
 

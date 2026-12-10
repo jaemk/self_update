@@ -903,6 +903,9 @@ pub(crate) trait UpdateInternals: sealed::Sealed {
     /// Optional download-progress callback to forward to the download step.
     fn progress_callback(&self) -> Option<std::sync::Arc<crate::DynProgressFn>>;
 
+    /// Optional byte cap to forward to the download step.
+    fn max_download_size(&self) -> Option<u64>;
+
     /// Optional post-update verification hook, run on the extracted binary before install.
     fn verify_callback(&self) -> Option<std::sync::Arc<crate::DynVerifyFn>>;
 
@@ -1326,7 +1329,7 @@ fn resolve_and_confirm<U: UpdateConfig + UpdateInternals + ?Sized>(
 }
 
 /// Build the [`Download`] for an asset, applying the auth/accept/extra headers, timeout, progress
-/// callback, and progress style from the updater. Shared by both orchestrators; the caller drives
+/// callback, size cap, and progress style from the updater. Shared by both orchestrators; the caller drives
 /// it with `download_to` (sync) or `download_to_async` (async).
 fn build_download<U: UpdateConfig + UpdateInternals + ?Sized>(
     u: &U,
@@ -1400,6 +1403,9 @@ fn build_download<U: UpdateConfig + UpdateInternals + ?Sized>(
     }
     if let Some(callback) = u.progress_callback() {
         download.set_progress_callback_arc(callback);
+    }
+    if let Some(max_bytes) = u.max_download_size() {
+        download.max_download_size(max_bytes);
     }
     download.show_download_progress(u.show_download_progress());
     #[cfg(feature = "progress-bar")]
@@ -5613,6 +5619,32 @@ mod tests {
                 .or_else(|| l.strip_prefix("authorization: "))
                 .map(|v| v.to_string())
         })
+    }
+
+    #[cfg(feature = "github")]
+    #[test]
+    fn download_path_applies_builder_max_download_size() {
+        // The builder's cap must reach the `Download` both orchestrators drive: the stub serves 7
+        // bytes, so a 3-byte cap fails the download and a 7-byte cap lets it through.
+        for (cap, ok) in [(3, false), (7, true)] {
+            let (base, _captured) = download_auth_capture_stub();
+            let upd = crate::backends::github::Update::configure()
+                .repo_owner("o")
+                .repo_name("r")
+                .bin_name("app")
+                .current_version("0.1.0")
+                .max_download_size(cap)
+                .build()
+                .unwrap();
+            let asset = super::ReleaseAsset::new("app.tar.gz", format!("{base}/app.tar.gz"));
+            let res = super::build_download(&upd, &asset)
+                .unwrap()
+                .download_to(&mut Vec::new());
+            assert_eq!(res.is_ok(), ok, "cap {cap}: {res:?}");
+            if let Err(e) = res {
+                assert!(e.to_string().contains("max_download_size"), "{e}");
+            }
+        }
     }
 
     #[cfg(feature = "github")]

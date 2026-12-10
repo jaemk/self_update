@@ -918,6 +918,8 @@ pub(crate) struct CommonBuilderConfig {
     /// sets [`AuthScheme::Bearer`]. Threaded into the resolved [`RequestConfig::auth_scheme`].
     pub auth_scheme: AuthScheme,
     pub progress_callback: Option<crate::ProgressCallback>,
+    /// Cap on the bytes each download may stream, set by `max_download_size(..)`. `None` is no cap.
+    pub max_download_size: Option<u64>,
     pub verify: Option<crate::VerifyCallback>,
     /// Pre-extraction hook over the downloaded archive, set by `verify_archive(..)`. Distinct from
     /// [`verify`](Self::verify), which runs later and over the extracted binary.
@@ -972,6 +974,7 @@ impl std::fmt::Debug for CommonBuilderConfig {
             auth_token_from_env,
             auth_scheme,
             progress_callback,
+            max_download_size,
             verify,
             verify_archive,
             asset_matcher,
@@ -1010,6 +1013,7 @@ impl std::fmt::Debug for CommonBuilderConfig {
             .field("auth_token_from_env", auth_token_from_env)
             .field("auth_scheme", auth_scheme)
             .field("progress_callback", progress_callback)
+            .field("max_download_size", max_download_size)
             .field("verify", verify)
             .field("verify_archive", verify_archive)
             .field("asset_matcher", asset_matcher);
@@ -1053,6 +1057,7 @@ impl Default for CommonBuilderConfig {
             auth_token_from_env: false,
             auth_scheme: AuthScheme::default(),
             progress_callback: None,
+            max_download_size: None,
             verify: None,
             verify_archive: None,
             asset_matcher: None,
@@ -1126,6 +1131,7 @@ impl CommonBuilderConfig {
             #[cfg(feature = "progress-bar")]
             progress_chars: self.progress_chars.clone(),
             progress_callback: self.progress_callback.clone(),
+            max_download_size: self.max_download_size,
             verify: self.verify.clone(),
             verify_archive: self.verify_archive.clone(),
             asset_matcher: self.asset_matcher.clone(),
@@ -1226,6 +1232,8 @@ pub(crate) struct CommonConfig {
     #[cfg(feature = "progress-bar")]
     pub progress_chars: String,
     pub progress_callback: Option<crate::ProgressCallback>,
+    /// Cap on the bytes each download may stream, set by `max_download_size(..)`. `None` is no cap.
+    pub max_download_size: Option<u64>,
     pub verify: Option<crate::VerifyCallback>,
     /// Pre-extraction hook over the downloaded archive; see
     /// [`CommonBuilderConfig::verify_archive`].
@@ -1818,6 +1826,7 @@ mod tests {
             "auth_token_from_env",
             "auth_scheme",
             "progress_callback",
+            "max_download_size",
             "verify",
             "verify_archive",
             "asset_matcher",
