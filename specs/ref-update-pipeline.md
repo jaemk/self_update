@@ -73,8 +73,17 @@ created and the asset is downloaded to `<tmpdir>/<asset.name>` (`src/update.rs:u
 `Download` from the asset URL, applies auth/`api_headers`, sets `ACCEPT:
 application/octet-stream`, merges the user's `request_headers()` *after* (so a same-named
 user header overrides), forwards the injected HTTP client, per-request timeout, progress
-callback, and progress style. The download is driven by `download_to` (sync, `src/lib.rs:download_to`)
+callback, `max_download_size` cap, and progress style. The `checksum_from_asset` sums download is built
+the same way (`src/update.rs:build_sums_download`), so it carries the same cap, applied to it
+separately. The download is driven by `download_to` (sync, `src/lib.rs:download_to`)
 or `download_to_async` (`src/lib.rs:download_to_async`). The retry budget covers the download's request-establishment phase (before bytes stream); mid-stream failures are not retried.
+
+With a `max_download_size` cap set, `Download` rejects a response whose `Content-Length` is above
+the cap before writing anything (`src/lib.rs:check_content_length`), and checks each chunk before
+writing it (`src/lib.rs:check_chunk`), so `dest` never receives more than the cap; a body of
+exactly the cap passes. Both fail with `Error::DownloadTooLarge { url, max_bytes, content_length }`
+(url redacted via `redact_url`). The cap counts bytes as the HTTP client delivers them, so it bounds
+the archive, not its extracted size, and it does not apply to release-listing requests.
 
 ### Extract
 
@@ -299,8 +308,8 @@ via `into_version_status`.
 - `update::ReleaseStatus` (`#[non_exhaustive]`): `into_version_status`, `is_up_to_date`, `is_updated`.
 - `VersionStatus` (`#[non_exhaustive]`): `version`, `is_up_to_date`, `is_updated`, `Display`.
 - `Download`: `from_url`, `show_download_progress`, `timeout`, `progress_callback`,
-  `progress_style`, `replace_headers`, `request_header`, `download_to`, `download_to_async`
-  (feature `async`).
+  `progress_style`, `replace_headers`, `request_header`, `max_download_size`, `download_to`,
+  `download_to_async` (feature `async`).
 - `Extract`: `from_source`, `archive`, `extract_into`, `extract_file`; the path
   arguments take `impl AsRef<Path>` (as do `Move` / `MoveAll`), with no lifetime
   parameter on the types.
@@ -345,6 +354,10 @@ under feature `async`; the free `update::update_extended_async` they route to is
   (`install_target_line`, `src/update.rs:install_target_line`).
 - The retry budget covers the download's request-establishment phase (before bytes stream); mid-stream failures are not retried. User `request_headers` override the crate's ACCEPT/auth
   headers on the download.
+- A `max_download_size` cap reaches every download the updater makes (asset and sums file, sync
+  and async) through `build_download`. A capped `Download` never writes more than the cap to
+  `dest`, rejects an over-cap `Content-Length` before writing, allows exactly the cap, and reports
+  `Error::DownloadTooLarge`, never `Error::Io`. Default is no cap.
 - When `check_install_path_writable` is `true`, the preflight probe (`probe_writable`,
   `src/update.rs:probe_writable`) runs after confirmation and before any download, targeting the bundle's parent
   directory in bundle mode and `bin_install_path` otherwise; only a definite `PermissionDenied`
@@ -402,7 +415,11 @@ covers the bundle-mode resolution (`build_resolves_bundle_mode_with_an_explicit_
 (extraction), `move_all_commits_every_move`, `move_all_rolls_back_on_failure`,
 `move_all_installs_fresh_destinations`, `move_all_second_commit_is_a_noop`,
 `download_invokes_progress_callback`, the `download_header_*` / `replace_headers_*` header
-tests, and `status_is_up_to_date`. Doctests in the `lib.rs` crate docs cover the manual
+tests, the `download_max_download_size_*` cap tests, `download_too_large_url_redacts_presigned_s3_signature`,
+`download_to_async_enforces_max_download_size` (feature `async`), and `status_is_up_to_date`.
+`update.rs` also has `download_path_applies_builder_max_download_size` and
+`sums_download_applies_builder_max_download_size`; `backends/custom.rs` has
+`update_async_enforces_builder_max_download_size` (async end to end). Doctests in the `lib.rs` crate docs cover the manual
 download/extract/replace and `MoveAll` flows.
 
 ## Related

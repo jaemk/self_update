@@ -829,6 +829,41 @@ configured proxies in order, first match wins); on a ureq-only build the agent h
 slot, so the configured proxy replaces the env-var one. A client injected via `http_client` /
 `reqwest_client` / `ureq_agent` owns its own proxy configuration and ignores this setter.
 
+### Download size cap
+
+`.max_download_size(bytes)` caps each download the updater makes: the release asset, and
+separately the `checksum_from_asset` sums file. There is no cap by default. A download over the
+cap fails with [`Error::DownloadTooLarge`](crate::errors::Error::DownloadTooLarge), before anything
+is written when the `Content-Length` is already above it, and otherwise before the chunk that would
+cross it. Its `url` says which download it was. The variant is `#[non_exhaustive]`, so match it
+with `..`:
+
+```rust
+# #[cfg(feature = "github")]
+fn update() -> Result<(), Box<dyn std::error::Error>> {
+    let res = self_update::backends::github::Update::configure()
+        .repo_owner("jaemk")
+        .repo_name("self_update")
+        .bin_name("github")
+        .current_version(self_update::cargo_crate_version!())
+        .max_download_size(50 * 1024 * 1024)
+        .build()?
+        .update();
+    match res {
+        Err(self_update::Error::DownloadTooLarge { url, max_bytes, .. }) => {
+            eprintln!("{url} is over the {max_bytes} byte cap");
+        }
+        other => {
+            other?;
+        }
+    }
+    Ok(())
+}
+```
+
+Note that release-listing requests are not capped, and the cap bounds the archive, not what it
+extracts to. [`Download`](crate::Download) has the same setter for standalone downloads.
+
 ### Custom HTTP client
 
 The `.timeout()` / `.request_header()` / `.retries()` / `.proxy()` / `.add_root_certificate()`
@@ -2233,9 +2268,9 @@ pub struct Download {
     progress_chars: String,
     timeout: Option<std::time::Duration>,
     on_progress: Option<ProgressCallback>,
-    /// Optional cap on the number of bytes streamed into `dest`. `None` (the default) means no cap,
-    /// preserving prior unbounded behavior. When set, the streaming download aborts with an error as
-    /// soon as the total bytes written would exceed this many bytes.
+    /// Optional cap on the number of bytes streamed into `dest`. `None` (the default) means no cap.
+    /// When set, an advertised `Content-Length` above it is rejected up front, and the stream
+    /// aborts before a chunk that would take the total past it is written.
     max_download_size: Option<u64>,
     /// Number of times to retry establishing the download request (before any bytes are streamed)
     /// with exponential backoff. `0` (the default) means a single attempt, preserving the prior
@@ -2296,16 +2331,43 @@ impl std::fmt::Debug for Download {
     }
 }
 
-/// Build the error returned when a streaming download exceeds its configured
-/// [`max_download_size`](Download::max_download_size) cap. Reported as an [`Error::Io`] with a
-/// message naming the cap so the failure mode is unambiguous.
-fn max_download_size_exceeded(cap: u64) -> Error {
-    Error::Io(io::Error::other(format!(
-        "download exceeded the configured max_download_size cap of {cap} bytes"
-    )))
-}
-
 impl Download {
+    /// The [`Error::DownloadTooLarge`] for this download's URL and `cap`. `content_length` is the
+    /// response's advertised size, when it sent one.
+    fn too_large(&self, cap: u64, content_length: Option<u64>) -> Error {
+        Error::DownloadTooLarge {
+            url: errors::redact_url(&self.url),
+            max_bytes: cap,
+            content_length,
+        }
+    }
+
+    /// Fail with [`Error::DownloadTooLarge`] when the response advertises a `Content-Length`
+    /// above the cap, so an oversized download is rejected before anything is written.
+    fn check_content_length(&self, content_length: Option<u64>) -> Result<()> {
+        match (self.max_download_size, content_length) {
+            (Some(cap), Some(len)) if len > cap => Err(self.too_large(cap, content_length)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fail with [`Error::DownloadTooLarge`] when writing `chunk_len` more bytes after
+    /// `downloaded` would take the body past the cap. Checked before the write, so `dest` never
+    /// receives more than the cap.
+    fn check_chunk(
+        &self,
+        downloaded: u64,
+        chunk_len: usize,
+        content_length: Option<u64>,
+    ) -> Result<()> {
+        match self.max_download_size {
+            Some(cap) if downloaded.saturating_add(chunk_len as u64) > cap => {
+                Err(self.too_large(cap, content_length))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Specify download url. Accepts anything string-like (`&str`, `String`, …).
     pub fn from_url(url: impl Into<String>) -> Self {
         Self {
@@ -2344,10 +2406,20 @@ impl Download {
         self
     }
 
-    /// Cap the number of bytes this download will stream into `dest`. Once the running total of
-    /// written bytes exceeds `max_bytes`, the download aborts with an [`Error`] instead of writing
-    /// an unbounded amount (useful to defend against a server that streams far more than the
-    /// advertised `Content-Length`). Defaults to no cap, so existing behavior is unchanged.
+    /// Cap the number of bytes this download will stream into `dest`. Defaults to no cap.
+    ///
+    /// A response whose `Content-Length` is above `max_bytes` fails before anything is written. A
+    /// body that runs past the cap anyway (no `Content-Length`, or one that under-reports) fails
+    /// as soon as the next chunk would cross it, so `dest` never receives more than `max_bytes`;
+    /// exactly `max_bytes` is allowed. Both fail with [`Error::DownloadTooLarge`] and are not
+    /// retried (`retries` covers only establishing the request).
+    ///
+    /// On a mid-stream failure `dest` keeps the chunks written before it (at most `max_bytes`);
+    /// discard it. The updaters download into a temp dir that is removed, so a failed update
+    /// leaves nothing behind.
+    ///
+    /// Note that the cap counts bytes as the HTTP client delivers them, so it bounds the archive,
+    /// not what it extracts to.
     pub fn max_download_size(&mut self, max_bytes: u64) -> &mut Self {
         self.max_download_size = Some(max_bytes);
         self
@@ -2551,6 +2623,8 @@ impl Download {
     ///     * Progress-bar errors
     ///     * Reading from response to `BufReader`-buffer
     ///     * Writing from `BufReader`-buffer to `File`
+    ///     * [`Error::DownloadTooLarge`] when a [`max_download_size`](Self::max_download_size) cap
+    ///       is set and the response is larger
     pub fn download_to<T: io::Write>(&self, mut dest: T) -> Result<()> {
         use io::BufRead;
         self.check_header_error()?;
@@ -2607,6 +2681,7 @@ impl Download {
             .unwrap_or(0);
         // `http_client::get` already errored on a non-success status (see `download_to_async`).
         let total = if size == 0 { None } else { Some(size) };
+        self.check_content_length(total)?;
         #[cfg(feature = "progress-bar")]
         let show_progress = if size == 0 { false } else { self.show_progress };
 
@@ -2629,6 +2704,7 @@ impl Download {
         loop {
             let n = {
                 let buf = src.fill_buf()?;
+                self.check_chunk(downloaded, buf.len(), total)?;
                 dest.write_all(buf)?;
                 buf.len()
             };
@@ -2637,11 +2713,6 @@ impl Download {
             }
             src.consume(n);
             downloaded += n as u64;
-            if let Some(cap) = self.max_download_size
-                && downloaded > cap
-            {
-                return Err(max_download_size_exceeded(cap));
-            }
 
             #[cfg(feature = "progress-bar")]
             if let Some(ref mut bar) = bar {
@@ -2718,6 +2789,7 @@ impl Download {
             .unwrap_or(0);
         // `get_async` already errored on a non-success status.
         let total = if size == 0 { None } else { Some(size) };
+        self.check_content_length(total)?;
         #[cfg(feature = "progress-bar")]
         let show_progress = if size == 0 { false } else { self.show_progress };
 
@@ -2740,13 +2812,9 @@ impl Download {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
+            self.check_chunk(downloaded, chunk.len(), total)?;
             dest.write_all(&chunk)?;
             downloaded += chunk.len() as u64;
-            if let Some(cap) = self.max_download_size
-                && downloaded > cap
-            {
-                return Err(max_download_size_exceeded(cap));
-            }
 
             #[cfg(feature = "progress-bar")]
             if let Some(ref mut bar) = bar {
@@ -3789,32 +3857,186 @@ mod tests {
 
     // --- S4: optional max_download_size cap ---------------------------------------------------
 
-    #[test]
-    fn download_max_download_size_aborts_when_body_exceeds_cap() {
-        // S4: a body larger than the configured cap aborts the streaming download with an error
-        // naming the cap, instead of writing an unbounded amount to `dest`.
-        let body = vec![0u8; 4096];
+    /// Run a sync `Download` capped at `cap` against a [`DlClient`] serving `body` with the given
+    /// `Content-Length`, returning the result and the bytes written to `dest`.
+    fn capped_download(
+        url: &str,
+        body: Vec<u8>,
+        content_length: Option<u64>,
+        cap: u64,
+    ) -> (Result<()>, Vec<u8>) {
         let client = std::sync::Arc::new(DlClient {
-            body: body.clone(),
-            content_length: Some(body.len() as u64),
+            body,
+            content_length,
             requested: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         });
-
         let mut out = Vec::new();
-        let mut dl = Download::from_url("https://nonroutable.invalid/big.bin");
+        let mut dl = Download::from_url(url);
         dl.set_http_client(
             Some(client),
             #[cfg(feature = "async")]
             None,
         );
-        dl.max_download_size(1024);
+        dl.max_download_size(cap);
         let res = dl.download_to(&mut out);
-        assert!(res.is_err(), "a body over the cap must error");
-        let msg = res.unwrap_err().to_string();
-        assert!(
-            msg.contains("max_download_size"),
-            "the error should name the cap: {msg}"
+        (res, out)
+    }
+
+    #[test]
+    fn download_max_download_size_rejects_content_length_over_cap_before_writing() {
+        // An advertised `Content-Length` above the cap fails before any byte reaches `dest`, with
+        // the typed variant carrying the url, the cap, and the advertised length.
+        let url = "https://nonroutable.invalid/big.bin";
+        let (res, out) = capped_download(url, vec![0u8; 4096], Some(4096), 1024);
+        match res {
+            Err(Error::DownloadTooLarge {
+                url: u,
+                max_bytes,
+                content_length,
+                ..
+            }) => {
+                assert_eq!(u, url);
+                assert_eq!(max_bytes, 1024);
+                assert_eq!(content_length, Some(4096));
+            }
+            other => panic!("expected DownloadTooLarge, got {other:?}"),
+        }
+        assert!(out.is_empty(), "nothing is written: {} bytes", out.len());
+    }
+
+    #[test]
+    fn download_max_download_size_stops_unadvertised_body_before_writing_past_cap() {
+        // With no `Content-Length` the cap is enforced on the stream, and checked before each
+        // write, so `dest` never holds more than the cap.
+        let (res, out) = capped_download(
+            "https://nonroutable.invalid/big.bin",
+            vec![0u8; 4096],
+            None,
+            1024,
         );
+        let err = res.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::DownloadTooLarge {
+                    max_bytes: 1024,
+                    content_length: None,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("max_download_size"), "{err}");
+        assert!(
+            out.len() <= 1024,
+            "dest got {} bytes past a 1024 cap",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn download_max_download_size_stops_body_running_past_its_content_length() {
+        // A server that under-reports `Content-Length` passes the up-front check and is caught on
+        // the stream; the error keeps the advertised length and says the server sent more.
+        let (res, out) = capped_download(
+            "https://nonroutable.invalid/big.bin",
+            vec![0u8; 4096],
+            Some(100),
+            1024,
+        );
+        let err = res.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::DownloadTooLarge {
+                    max_bytes: 1024,
+                    content_length: Some(100),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("more than its advertised Content-Length of 100"),
+            "{err}"
+        );
+        assert!(
+            out.len() <= 1024,
+            "dest got {} bytes past a 1024 cap",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn download_max_download_size_counts_across_chunks() {
+        // `download_to` reads through an 8 KiB `BufReader`, so a 10000-byte body arrives as an
+        // 8192-byte chunk then a 1808-byte one. The cap is checked on the running total before
+        // each write: chunks summing to exactly the cap pass, and a second chunk that would cross
+        // it is rejected with only the first chunk written.
+        let body = vec![5u8; 10_000];
+        let (res, out) = capped_download(
+            "https://nonroutable.invalid/two-chunks.bin",
+            body.clone(),
+            None,
+            10_000,
+        );
+        res.unwrap();
+        assert_eq!(
+            out, body,
+            "chunks summing to exactly the cap download in full"
+        );
+
+        let (res, out) = capped_download(
+            "https://nonroutable.invalid/two-chunks.bin",
+            body,
+            None,
+            9_000,
+        );
+        let err = res.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::DownloadTooLarge {
+                    max_bytes: 9_000,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(out.len(), 8192, "only the first chunk is written");
+    }
+
+    #[test]
+    fn download_max_download_size_allows_body_exactly_at_cap() {
+        // The cap is inclusive: a body of exactly `max_bytes` (advertised or not) downloads.
+        for content_length in [Some(1024), None] {
+            let body = vec![3u8; 1024];
+            let (res, out) = capped_download(
+                "https://nonroutable.invalid/exact.bin",
+                body.clone(),
+                content_length,
+                1024,
+            );
+            res.unwrap();
+            assert_eq!(out, body, "content_length {content_length:?}");
+        }
+    }
+
+    #[test]
+    fn download_too_large_url_redacts_presigned_s3_signature() {
+        // The variant's url goes through the same redaction as the HTTP error variants, and is
+        // what `Error::url()` returns.
+        let (res, _) = capped_download(
+            "https://bucket.s3.amazonaws.com/app.tar.gz?X-Amz-Signature=deadbeefcafe",
+            vec![0u8; 64],
+            Some(64),
+            8,
+        );
+        let err = res.unwrap_err();
+        let url = err.url().expect("DownloadTooLarge carries a url");
+        assert!(!url.contains("deadbeefcafe"), "{url}");
+        assert!(!err.to_string().contains("deadbeefcafe"), "{err}");
     }
 
     #[test]
@@ -3926,6 +4148,45 @@ mod tests {
             "exactly one async GET went through the injected client"
         );
         assert_eq!(urls[0], "https://nonroutable.invalid/asset.bin");
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn download_to_async_enforces_max_download_size() {
+        // The async path applies both checks: an advertised `Content-Length` over the cap and a
+        // body over the cap with no `Content-Length` each fail with `DownloadTooLarge` and leave
+        // `dest` empty (the test double streams the body as one chunk); a body at the cap passes.
+        for (content_length, body_len, cap, ok) in [
+            (Some(4096), 4096, 1024, false),
+            (None, 4096, 1024, false),
+            (Some(1024), 1024, 1024, true),
+        ] {
+            let client = std::sync::Arc::new(DlAsyncClient {
+                body: vec![0u8; body_len],
+                content_length,
+                requested: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            });
+            let mut out = Vec::new();
+            let mut dl = Download::from_url("https://nonroutable.invalid/asset.bin");
+            dl.set_http_client(None, Some(client));
+            dl.max_download_size(cap);
+            let res = dl.download_to_async(&mut out).await;
+            if ok {
+                res.unwrap();
+                assert_eq!(out.len(), body_len);
+            } else {
+                let err = res.unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        Error::DownloadTooLarge { max_bytes, content_length: cl, .. }
+                            if max_bytes == cap && cl == content_length
+                    ),
+                    "{err:?}"
+                );
+                assert!(out.is_empty(), "dest got {} bytes", out.len());
+            }
+        }
     }
 
     #[cfg(feature = "async")]

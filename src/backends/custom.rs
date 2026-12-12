@@ -1565,5 +1565,86 @@ mod tests {
                 "the installed file must be the binary extracted from the archive"
             );
         }
+
+        // The builder's `max_download_size` reaches the async orchestrator's asset download: an
+        // asset served with a `Content-Length` over the cap fails the async update with
+        // `DownloadTooLarge` naming the asset url, and nothing is installed.
+        #[tokio::test]
+        async fn update_async_enforces_builder_max_download_size() {
+            use std::io::{Read as _, Write as _};
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = [b'x'; 64];
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+            });
+
+            struct ServingSource {
+                url: String,
+            }
+            impl AsyncReleaseSource for ServingSource {
+                async fn get_latest_release(&self) -> crate::errors::Result<Release> {
+                    self.get_release_version("2.0.0").await
+                }
+                async fn get_releases(&self) -> crate::errors::Result<Vec<Release>> {
+                    Ok(vec![self.get_release_version("2.0.0").await?])
+                }
+                async fn get_release_version(&self, ver: &str) -> crate::errors::Result<Release> {
+                    Release::builder()
+                        .version(ver)
+                        .asset(ReleaseAsset::new("app.tar.gz", self.url.clone()))
+                        .build()
+                }
+            }
+
+            let install_dir = tempfile::tempdir().unwrap();
+            let install_path = install_dir.path().join("installed-app");
+            let asset_url = format!("{base}/app.tar.gz");
+            let upd = AsyncUpdate::configure()
+                .source(ServingSource {
+                    url: asset_url.clone(),
+                })
+                .bin_name("app")
+                .target("x86_64-unknown-linux-gnu")
+                .current_version("1.0.0")
+                .bin_install_path(&install_path)
+                .no_confirm(true)
+                .show_output(false)
+                .asset_matcher(|assets| assets.first().cloned())
+                .max_download_size(16)
+                .build_async()
+                .unwrap();
+
+            let err = upd
+                .update_extended_async()
+                .await
+                .expect_err("a 64-byte asset over a 16-byte cap must fail the update");
+            match &err {
+                crate::errors::Error::DownloadTooLarge {
+                    url,
+                    max_bytes,
+                    content_length,
+                    ..
+                } => {
+                    assert_eq!(url, &asset_url);
+                    assert_eq!(*max_bytes, 16);
+                    assert_eq!(*content_length, Some(64));
+                }
+                other => panic!("expected DownloadTooLarge, got {other:?}"),
+            }
+            assert!(!install_path.exists(), "nothing may be installed");
+        }
     }
 }

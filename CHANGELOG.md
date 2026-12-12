@@ -8,6 +8,29 @@
 
 ### Removed
 
+## [1.4.0]
+Additive over `1.3.4`: a download size cap on the `Update` builders and a typed error for it. No
+API breaks. One behavior change: a capped `Download` now reports `Error::DownloadTooLarge` instead
+of `Error::Io` (see Changed).
+
+### Added
+- `max_download_size(bytes)` on every `Update` builder (sync and async). It forwards the cap to
+  the release asset download, and separately to the sums file download of `checksum_from_asset`.
+  Before, only a hand-built `Download` could set one, so an update had no bound on the bytes it
+  streamed.
+- `Error::DownloadTooLarge { url, max_bytes, content_length }`, returned when a download exceeds
+  its `max_download_size` cap. `Error::url()` returns its `url`.
+
+### Changed
+- `Download` with a `max_download_size` cap now fails with `Error::DownloadTooLarge` instead of an
+  `Error::Io` carrying a message. There is no compile error for this: a match on `Error::Io` (or
+  on the old message) for this case now falls through to its wildcard arm. Match the new variant,
+  with `..` since it is `#[non_exhaustive]`:
+  `Err(Error::DownloadTooLarge { url, max_bytes, .. }) => ...`.
+- `Download` rejects a response whose `Content-Length` is above the cap before writing anything,
+  and checks the cap before each write, so `dest` never receives more than the cap. Before, the
+  body streamed until the running total passed the cap, leaving up to one extra chunk in `dest`.
+
 ## [1.3.4]
 Dependency update over `1.3.3`. No migration needed.
 

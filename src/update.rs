@@ -903,6 +903,9 @@ pub(crate) trait UpdateInternals: sealed::Sealed {
     /// Optional download-progress callback to forward to the download step.
     fn progress_callback(&self) -> Option<std::sync::Arc<crate::DynProgressFn>>;
 
+    /// Optional byte cap to forward to the download step.
+    fn max_download_size(&self) -> Option<u64>;
+
     /// Optional post-update verification hook, run on the extracted binary before install.
     fn verify_callback(&self) -> Option<std::sync::Arc<crate::DynVerifyFn>>;
 
@@ -1326,8 +1329,8 @@ fn resolve_and_confirm<U: UpdateConfig + UpdateInternals + ?Sized>(
 }
 
 /// Build the [`Download`] for an asset, applying the auth/accept/extra headers, timeout, progress
-/// callback, and progress style from the updater. Shared by both orchestrators; the caller drives
-/// it with `download_to` (sync) or `download_to_async` (async).
+/// callback, size cap, and progress style from the updater. Shared by both orchestrators; the
+/// caller drives it with `download_to` (sync) or `download_to_async` (async).
 fn build_download<U: UpdateConfig + UpdateInternals + ?Sized>(
     u: &U,
     target_asset: &ReleaseAsset,
@@ -1400,6 +1403,9 @@ fn build_download<U: UpdateConfig + UpdateInternals + ?Sized>(
     }
     if let Some(callback) = u.progress_callback() {
         download.set_progress_callback_arc(callback);
+    }
+    if let Some(max_bytes) = u.max_download_size() {
+        download.max_download_size(max_bytes);
     }
     download.show_download_progress(u.show_download_progress());
     #[cfg(feature = "progress-bar")]
@@ -5613,6 +5619,66 @@ mod tests {
                 .or_else(|| l.strip_prefix("authorization: "))
                 .map(|v| v.to_string())
         })
+    }
+
+    #[cfg(feature = "github")]
+    #[test]
+    fn download_path_applies_builder_max_download_size() {
+        // The builder's cap must reach the `Download` both orchestrators drive: the stub serves 7
+        // bytes, so a 3-byte cap fails the download and a 7-byte cap lets it through.
+        for (cap, ok) in [(3, false), (7, true)] {
+            let (base, _captured) = download_auth_capture_stub();
+            let upd = crate::backends::github::Update::configure()
+                .repo_owner("o")
+                .repo_name("r")
+                .bin_name("app")
+                .current_version("0.1.0")
+                .max_download_size(cap)
+                .build()
+                .unwrap();
+            let asset = super::ReleaseAsset::new("app.tar.gz", format!("{base}/app.tar.gz"));
+            let res = super::build_download(&upd, &asset)
+                .unwrap()
+                .download_to(&mut Vec::new());
+            assert_eq!(res.is_ok(), ok, "cap {cap}: {res:?}");
+            if let Err(e) = res {
+                assert!(
+                    matches!(e, crate::errors::Error::DownloadTooLarge { max_bytes, .. } if max_bytes == cap),
+                    "{e:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "checksums", any(feature = "github", feature = "gitlab")))]
+    #[test]
+    fn sums_download_applies_builder_max_download_size() {
+        // `checksum_from_asset`'s sums fetch is capped like the asset: the stub serves 7 bytes, so
+        // a 3-byte cap fails the sums download, and the error's url names the sums asset.
+        let (base, _captured) = download_auth_capture_stub();
+        let upd = crate::backends::custom::Update::configure()
+            .source(BoundSource)
+            .bin_name("app")
+            .target("x86_64-unknown-linux-gnu")
+            .current_version("1.0.0")
+            .checksum_from_asset("SHA256SUMS")
+            .max_download_size(3)
+            .build()
+            .unwrap();
+        let sums_url = format!("{base}/SHA256SUMS");
+        let sums_asset = super::ReleaseAsset::new("SHA256SUMS", sums_url.clone());
+        let err = super::build_sums_download(&upd, &sums_asset)
+            .unwrap()
+            .download_to(&mut Vec::new())
+            .expect_err("a 7-byte sums file over a 3-byte cap must fail");
+        assert!(
+            matches!(
+                err,
+                crate::errors::Error::DownloadTooLarge { max_bytes: 3, .. }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.url(), Some(sums_url.as_str()));
     }
 
     #[cfg(feature = "github")]

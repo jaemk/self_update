@@ -282,6 +282,9 @@ macro_rules! impl_update_config_accessors {
             fn progress_callback(&self) -> Option<std::sync::Arc<crate::DynProgressFn>> {
                 self.common.progress_callback.as_ref().map(|c| c.0.clone())
             }
+            fn max_download_size(&self) -> Option<u64> {
+                self.common.max_download_size
+            }
             fn verify_callback(&self) -> Option<std::sync::Arc<crate::DynVerifyFn>> {
                 self.common.verify.as_ref().map(|c| c.0.clone())
             }
@@ -953,6 +956,25 @@ macro_rules! impl_common_builder_setters {
         ) -> &mut Self {
             self.common.progress_callback =
                 Some(crate::ProgressCallback(std::sync::Arc::new(callback)));
+            self
+        }
+
+        /// Cap the bytes each download of this update may stream. Defaults to no cap.
+        ///
+        /// The cap applies to the release asset and, separately, to the sums file of
+        /// `checksum_from_asset`; it is per download, not a total. A download over the cap fails
+        /// the update with [`Error::DownloadTooLarge`](crate::Error::DownloadTooLarge), whose
+        /// `url` says which download it was: up front when the `Content-Length` is already above
+        /// it, else before the chunk that would cross it is written. See
+        /// [`Download::max_download_size`](crate::Download::max_download_size).
+        ///
+        /// Set it to the asset's known size when a trusted source (e.g. a signed manifest) states
+        /// one; exactly `max_bytes` is allowed.
+        ///
+        /// Note that it does not cover the release-listing / metadata requests, and it bounds
+        /// the downloaded archive, not what it extracts to.
+        pub fn max_download_size(&mut self, max_bytes: u64) -> &mut Self {
+            self.common.max_download_size = Some(max_bytes);
             self
         }
 
