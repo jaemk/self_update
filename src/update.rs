@@ -1329,8 +1329,8 @@ fn resolve_and_confirm<U: UpdateConfig + UpdateInternals + ?Sized>(
 }
 
 /// Build the [`Download`] for an asset, applying the auth/accept/extra headers, timeout, progress
-/// callback, size cap, and progress style from the updater. Shared by both orchestrators; the caller drives
-/// it with `download_to` (sync) or `download_to_async` (async).
+/// callback, size cap, and progress style from the updater. Shared by both orchestrators; the
+/// caller drives it with `download_to` (sync) or `download_to_async` (async).
 fn build_download<U: UpdateConfig + UpdateInternals + ?Sized>(
     u: &U,
     target_asset: &ReleaseAsset,
@@ -5642,9 +5642,43 @@ mod tests {
                 .download_to(&mut Vec::new());
             assert_eq!(res.is_ok(), ok, "cap {cap}: {res:?}");
             if let Err(e) = res {
-                assert!(e.to_string().contains("max_download_size"), "{e}");
+                assert!(
+                    matches!(e, crate::errors::Error::DownloadTooLarge { max_bytes, .. } if max_bytes == cap),
+                    "{e:?}"
+                );
             }
         }
+    }
+
+    #[cfg(all(feature = "checksums", any(feature = "github", feature = "gitlab")))]
+    #[test]
+    fn sums_download_applies_builder_max_download_size() {
+        // `checksum_from_asset`'s sums fetch is capped like the asset: the stub serves 7 bytes, so
+        // a 3-byte cap fails the sums download, and the error's url names the sums asset.
+        let (base, _captured) = download_auth_capture_stub();
+        let upd = crate::backends::custom::Update::configure()
+            .source(BoundSource)
+            .bin_name("app")
+            .target("x86_64-unknown-linux-gnu")
+            .current_version("1.0.0")
+            .checksum_from_asset("SHA256SUMS")
+            .max_download_size(3)
+            .build()
+            .unwrap();
+        let sums_url = format!("{base}/SHA256SUMS");
+        let sums_asset = super::ReleaseAsset::new("SHA256SUMS", sums_url.clone());
+        let err = super::build_sums_download(&upd, &sums_asset)
+            .unwrap()
+            .download_to(&mut Vec::new())
+            .expect_err("a 7-byte sums file over a 3-byte cap must fail");
+        assert!(
+            matches!(
+                err,
+                crate::errors::Error::DownloadTooLarge { max_bytes: 3, .. }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.url(), Some(sums_url.as_str()));
     }
 
     #[cfg(feature = "github")]

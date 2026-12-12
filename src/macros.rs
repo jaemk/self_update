@@ -959,12 +959,20 @@ macro_rules! impl_common_builder_setters {
             self
         }
 
-        /// Cap the bytes each download of this update may stream (the release asset, and the
-        /// sums file of `checksum_from_asset`). A body that runs past `max_bytes` fails the
-        /// update instead of filling the disk; see
-        /// [`Download::max_download_size`](crate::Download::max_download_size). Defaults to no
-        /// cap. Set it to the asset's known size when a trusted source (e.g. a signed manifest)
-        /// states one.
+        /// Cap the bytes each download of this update may stream. Defaults to no cap.
+        ///
+        /// The cap applies to the release asset and, separately, to the sums file of
+        /// `checksum_from_asset`; it is per download, not a total. A download over the cap fails
+        /// the update with [`Error::DownloadTooLarge`](crate::Error::DownloadTooLarge), whose
+        /// `url` says which download it was: up front when the `Content-Length` is already above
+        /// it, else before the chunk that would cross it is written. See
+        /// [`Download::max_download_size`](crate::Download::max_download_size).
+        ///
+        /// Set it to the asset's known size when a trusted source (e.g. a signed manifest) states
+        /// one; exactly `max_bytes` is allowed.
+        ///
+        /// Note that it does not cover the release-listing / metadata requests, and it bounds
+        /// the downloaded archive, not what it extracts to.
         pub fn max_download_size(&mut self, max_bytes: u64) -> &mut Self {
             self.common.max_download_size = Some(max_bytes);
             self

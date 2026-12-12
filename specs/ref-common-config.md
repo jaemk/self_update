@@ -24,7 +24,7 @@ backend's `UpdateBuilder` is configured. Each backend's builder embeds it as a
 (`src/backends/common.rs:bin_path_in_archive_auto`, internal `bool` tracking whether `bin_path_in_archive` was
 auto-derived from `bin_name`), `show_download_progress`, `show_output`,
 `no_confirm`, `current_version`, `release_tag`, `progress_template`,
-`progress_chars`, `auth_token`, `progress_callback`, `verify`, `asset_matcher`,
+`progress_chars`, `auth_token`, `progress_callback`, `max_download_size`, `verify`, `asset_matcher`,
 `checksum` and `verify_release_digest` (under `checksums`), and `verifying_keys`
 (under `signatures`). (The full struct also carries `check_install_path_writable`,
 `bundle_path_in_archive`, `bundle_install_path`, `show_release_notes`, `update_strategy`,
@@ -198,6 +198,9 @@ parses versions from object keys and the custom backend supplies its own `Releas
   the auth token), and `dangerously_allow_non_https_auth_forwarding()` (allow the
   token over http to a host-matched request); the macro itself is defined at `src/macros.rs:request_config_setters`.
 - `progress_callback(impl Fn(u64, Option<u64>) ...)` (`src/macros.rs:progress_callback`).
+- `max_download_size(u64)` (`src/macros.rs:max_download_size`) - cap, in bytes, forwarded by
+  `build_download` to the asset download and separately to the `checksum_from_asset` sums download.
+  Unset (`None`) by default, meaning no cap. Exceeding it is `Error::DownloadTooLarge`.
 - `asset_matcher(impl Fn(&[ReleaseAsset]) -> Option<ReleaseAsset> ...)`
   (`src/macros.rs:asset_matcher`).
 - `verify_binary(impl Fn(&Path) -> Result<()> ...)` (`src/macros.rs:verify_binary`) - the post-update
@@ -246,7 +249,7 @@ the same `(@emit ...)` arm (`src/macros.rs:impl_update_config_accessors`). The c
 (`(@internals ...)` arm, `src/macros.rs:impl_update_config_accessors`) live on the
 `pub(crate) trait UpdateInternals` (not the public `UpdateConfig`):
 `request_timeout`, `request_headers`, `request_config`, `request_client`,
-`request_async_client` (`async`), `progress_callback`,
+`request_async_client` (`async`), `progress_callback`, `max_download_size`,
 `verify_callback`, `verify_archive_callback`, `asset_matcher`, `verify_checksum`,
 `checksum_from_asset` and `verify_release_digest`
 (`checksums`), and `verifying_keys` (`src/macros.rs:verifying_keys`, `signatures`) -- the accessor and the

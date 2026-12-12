@@ -183,6 +183,25 @@ pub enum Error {
         /// The URL whose response was this status.
         url: String,
     },
+    /// A download exceeded its `max_download_size` cap.
+    ///
+    /// Set on a [`Download`](crate::Download) directly, or on an `Update` builder, which forwards
+    /// it to the release asset download and to the `checksum_from_asset` sums download. Raised
+    /// before anything is written when the response's `Content-Length` is already above the cap,
+    /// and otherwise as soon as the next chunk would take the body past it, so the destination
+    /// never receives more than `max_bytes`. Not retried.
+    #[non_exhaustive]
+    DownloadTooLarge {
+        /// The download URL. A presigned s3 URL has its `X-Amz-Signature` / `X-Amz-Credential`
+        /// values redacted, as in the HTTP error variants.
+        url: String,
+        /// The configured cap, in bytes.
+        max_bytes: u64,
+        /// The response's `Content-Length`, when the server sent one. Above `max_bytes` when the
+        /// download was rejected up front; at or below it when the body ran past its own
+        /// advertised length.
+        content_length: Option<u64>,
+    },
     /// No release (or no release asset matching the requested target) was found.
     ///
     /// This is the clean negative outcome of a release lookup: the remote listing had no release,
@@ -422,13 +441,15 @@ impl Error {
     }
 
     /// The URL of the request that failed, for the HTTP error variants
-    /// (`NotFound`/`Unauthorized`/`RateLimited`/`HttpStatus`); `None` otherwise.
+    /// (`NotFound`/`Unauthorized`/`RateLimited`/`HttpStatus`) and
+    /// [`DownloadTooLarge`](Error::DownloadTooLarge); `None` otherwise.
     pub fn url(&self) -> Option<&str> {
         match self {
             Error::NotFound { url } => Some(url.as_str()),
             Error::Unauthorized { url, .. } => Some(url.as_str()),
             Error::RateLimited { url, .. } => Some(url.as_str()),
             Error::HttpStatus { url, .. } => Some(url.as_str()),
+            Error::DownloadTooLarge { url, .. } => Some(url.as_str()),
             _ => None,
         }
     }
@@ -693,6 +714,23 @@ impl std::fmt::Display for Error {
                 "HttpStatusError: request to {} failed with status {}",
                 url, status
             ),
+            DownloadTooLarge {
+                url,
+                max_bytes,
+                content_length,
+            } => {
+                write!(
+                    f,
+                    "DownloadTooLargeError: download from {} exceeded the max_download_size cap \
+                     of {} bytes",
+                    url, max_bytes
+                )?;
+                match content_length {
+                    Some(len) if len > max_bytes => write!(f, " (Content-Length: {})", len),
+                    Some(len) => write!(f, " (body ran past its Content-Length of {})", len),
+                    None => Ok(()),
+                }
+            }
             NoReleaseFound { target } => match target {
                 Some(target) => write!(
                     f,
@@ -2614,6 +2652,33 @@ mod tests {
             None
         );
         assert_eq!(Error::Io(std::io::Error::other("x")).url(), None);
+    }
+
+    #[test]
+    fn download_too_large_display_url_and_no_status() {
+        let err = |content_length| Error::DownloadTooLarge {
+            url: "https://host/app.tar.gz".to_string(),
+            max_bytes: 1024,
+            content_length,
+        };
+        assert_eq!(
+            err(Some(4096)).to_string(),
+            "DownloadTooLargeError: download from https://host/app.tar.gz exceeded the \
+             max_download_size cap of 1024 bytes (Content-Length: 4096)"
+        );
+        assert_eq!(
+            err(Some(100)).to_string(),
+            "DownloadTooLargeError: download from https://host/app.tar.gz exceeded the \
+             max_download_size cap of 1024 bytes (body ran past its Content-Length of 100)"
+        );
+        assert_eq!(
+            err(None).to_string(),
+            "DownloadTooLargeError: download from https://host/app.tar.gz exceeded the \
+             max_download_size cap of 1024 bytes"
+        );
+        assert_eq!(err(None).url(), Some("https://host/app.tar.gz"));
+        assert_eq!(err(None).http_status(), None, "not an HTTP status error");
+        assert!(err(None).source().is_none());
     }
 
     // ArchiveNotEnabled Display prefix corrected to "ArchiveNotEnabledError: ...".

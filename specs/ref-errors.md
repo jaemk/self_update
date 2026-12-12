@@ -34,6 +34,7 @@ code builds them via the public constructors (`http_status_error(404, ..)`,
 | `Unauthorized { status: u16, url: String }` | A request completed and returned HTTP 401 or 403. `status` holds the exact code. Raised by both HTTP clients. `#[non_exhaustive]`. | none | no (struct fields) |
 | `RateLimited { status: u16, url: String, reset_at: Option<SystemTime>, retry_after: Option<Duration> }` | A 429 (always), or a 403 whose response carried a spent request quota (`x-ratelimit-remaining: 0`, or gitlab's `RateLimit-Remaining: 0`) *or* a usable `Retry-After` (GitHub's secondary rate limit, which can answer 403 + `Retry-After` while the remaining-quota header is still nonzero; a `Retry-After: 0` does not count as usable, see below). Raised by both HTTP clients via `status_to_error_with_headers` (`src/errors.rs:status_to_error_with_headers`), including the ureq injected-agent path (`src/http_client/ureq.rs:UreqClient::get` applies a per-request `http_status_as_error(false)` override, skipped when the injected agent's own config already disables it, so it reaches the header-aware check; the `StatusCode` arm at `src/http_client/ureq.rs:UreqClient::get` is now only a defensive fallback). `reset_at` comes from `x-ratelimit-reset` / `RateLimit-Reset` (a unix timestamp), `retry_after` from a delta-seconds `Retry-After`; both `None` when absent, unparseable, or beyond the 24h ceiling (`MAX_RATE_LIMIT_WAIT`, `src/errors.rs:MAX_RATE_LIMIT_WAIT`). A `Retry-After: 0` is treated the same as absent (`parse_retry_after` floors a zero delay to `None`), so a bare 403 carrying only `Retry-After: 0` stays `Unauthorized` instead of becoming a zero-wait `RateLimited`. `#[non_exhaustive]`. | none | no (struct fields) |
 | `HttpStatus { status: u16, url: String }` | A request completed and returned any other non-2xx status (e.g. 500, 503). Raised by both HTTP clients. `#[non_exhaustive]`. | none | no (struct fields) |
+| `DownloadTooLarge { url: String, max_bytes: u64, content_length: Option<u64> }` | A `Download` with a `max_download_size` cap (set directly, or forwarded from the `Update` builders to the asset and sums downloads) got a larger response (`lib.rs` `check_content_length` / `check_chunk`, both sync and async). Raised before writing when the `Content-Length` is above the cap, else before the chunk that would cross it. `url` goes through `redact_url`; `content_length` is the advertised length when sent. Not an HTTP status error: `http_status()` is `None`. `#[non_exhaustive]`. | none | no (struct fields) |
 | `NoReleaseFound { target: Option<String> }` | The clean negative of a release lookup: no release / no matching release for a tag/version (`github.rs`, `gitlab.rs`, `gitea.rs`, `s3.rs`), or the resolved release had no asset for the requested target (`update.rs`, with `target: Some(...)`). `#[non_exhaustive]`. | none | no (struct fields) |
 | `MissingAssetField { field: String }` | A release/asset payload was missing a required field (`url`/`name`/`tag_name`/`created_at`/`assets`/`browser_download_url`/`assets.links`) in each backend's DTO conversion (`github.rs`, `gitlab.rs`, `gitea.rs`). `String` so a custom source can report a dynamic field path (e.g. `assets[2].url`). `#[non_exhaustive]`. | none | no (struct fields) |
 | `InvalidResponse { source: Box<dyn Error + Send + Sync> }` | A backend response could not be parsed: a malformed (non-array) JSON release-listing body (`github.rs`, `gitlab.rs`, `gitea.rs`), the S3 listing regex build failure, and the S3 XML parse failure (`s3.rs`). The underlying error is carried as `source`. `#[non_exhaustive]`. | none | yes (boxed source) |
@@ -140,6 +141,7 @@ Each variant renders with a specific Display string:
 - `Unauthorized { status, url }` -> `"UnauthorizedError: request to {url} was not authorized (HTTP {status})"`
 - `RateLimited { status, url, reset_at, retry_after }` -> `"RateLimitedError: request to {url} was rate limited (HTTP {status})"`, then a wait clause when one is known: `"; retry in {n}s"` when `retry_after` is `Some` (a requested back-off, not necessarily proof the quota is spent -- GitHub's secondary rate limit can answer 403 + `Retry-After` while the quota is still nonzero), else `"; quota resets in {n}s"` when `reset_at` resolves to a still-future wait (omitted when neither field yields a wait, or the window has already elapsed), then always `"; set an auth token to raise the limit, or check less often"`. The two clauses are joined with `"; "` throughout, not a comma before the wait and a colon before the remedy.
 - `HttpStatus { status, url }` -> `"HttpStatusError: request to {url} failed with status {status}"`
+- `DownloadTooLarge { url, max_bytes, content_length }` -> `"DownloadTooLargeError: download from {url} exceeded the max_download_size cap of {max_bytes} bytes"`, then `" (Content-Length: {n})"` when `content_length` is above the cap, `" (body ran past its Content-Length of {n})"` when it is at or below it, and nothing when `None`
 - `NoReleaseFound { target: None }` -> `"ReleaseError: no release was found"`; with `Some(t)` -> `"ReleaseError: no release found with an asset for target \`{t}\`"`
 - `MissingAssetField { field }` -> `"ReleaseError: release/asset payload missing \`{field}\`"`
 - `InvalidResponse { source }` -> `"ReleaseError: invalid response: {source}"`
@@ -181,7 +183,7 @@ boxed-source variants `InvalidResponse`, `InvalidHeader`, `InvalidAuthToken`,
 `Internal` when its `source` is `Some`
 -- each via deref of the box. The `Internal { source: None }` form and all field-only variants
 (`VerificationRejected`, `ArchiveVerificationRejected`, `ChecksumSourceInvalid`, `ChecksumMismatch`, `Aborted`, `NotFound`, `Unauthorized`, `HttpStatus`,
-`RateLimited`, `NoReleaseFound`, `MissingAssetField`, `MissingField`, `InstallPathNotWritable`, `NoAppBundle`,
+`RateLimited`, `DownloadTooLarge`, `NoReleaseFound`, `MissingAssetField`, `MissingField`, `InstallPathNotWritable`, `NoAppBundle`,
 `ConflictingConfig`, `AppTranslocated`, `ArchiveNotEnabled`, `CompressionNotEnabled`,
 `InvalidAssetName`, `NoSignatures`, `SignatureNonUTF8`) return `None`. The concrete inner error of
 a boxed variant is reachable at runtime through `source()` and `downcast_ref::<ConcreteType>()`
@@ -212,12 +214,13 @@ response:
 pub fn url(&self) -> Option<&str>
 ```
 
-(`src/errors.rs:url`.) Returns the request URL for the HTTP error variants; `None` for everything
-else:
+(`src/errors.rs:url`.) Returns the request URL for the HTTP error variants and `DownloadTooLarge`;
+`None` for everything else:
 - `NotFound { url }` -> `Some(url)`
 - `Unauthorized { url, .. }` -> `Some(url)`
 - `RateLimited { url, .. }` -> `Some(url)`
 - `HttpStatus { url, .. }` -> `Some(url)`
+- `DownloadTooLarge { url, .. }` -> `Some(url)` (tells the asset download from the sums download)
 - all other variants -> `None`
 
 ### rate_limit_delay() helper

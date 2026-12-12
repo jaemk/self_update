@@ -4,10 +4,18 @@
 
 ### Added
 - `max_download_size(bytes)` on every `Update` builder (sync and async). It forwards the cap to
-  the release asset download, and to the sums file download of `checksum_from_asset`. Before, only
-  a hand-built `Download` could set one, so an update had no bound on the bytes it streamed.
+  the release asset download, and separately to the sums file download of `checksum_from_asset`.
+  Before, only a hand-built `Download` could set one, so an update had no bound on the bytes it
+  streamed.
+- `Error::DownloadTooLarge { url, max_bytes, content_length }`, returned when a download exceeds
+  its `max_download_size` cap. `Error::url()` returns its `url`.
 
 ### Changed
+- `Download` with a `max_download_size` cap now fails with `Error::DownloadTooLarge` instead of an
+  `Error::Io` carrying a message. Code that matched the `Io` form must match the new variant.
+- `Download` rejects a response whose `Content-Length` is above the cap before writing anything,
+  and checks the cap before each write, so `dest` never receives more than the cap. Before, the
+  body streamed until the running total passed the cap, leaving up to one extra chunk in `dest`.
 
 ### Removed
 
