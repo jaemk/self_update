@@ -727,7 +727,11 @@ impl std::fmt::Display for Error {
                 )?;
                 match content_length {
                     Some(len) if len > max_bytes => write!(f, " (Content-Length: {})", len),
-                    Some(len) => write!(f, " (body ran past its Content-Length of {})", len),
+                    Some(len) => write!(
+                        f,
+                        " (server sent more than its advertised Content-Length of {})",
+                        len
+                    ),
                     None => Ok(()),
                 }
             }
@@ -2669,7 +2673,8 @@ mod tests {
         assert_eq!(
             err(Some(100)).to_string(),
             "DownloadTooLargeError: download from https://host/app.tar.gz exceeded the \
-             max_download_size cap of 1024 bytes (body ran past its Content-Length of 100)"
+             max_download_size cap of 1024 bytes (server sent more than its advertised \
+             Content-Length of 100)"
         );
         assert_eq!(
             err(None).to_string(),
@@ -3042,7 +3047,7 @@ mod tests {
     // `#[non_exhaustive]`): `Internal`, `VerificationRejected`, `ArchiveVerificationRejected`,
     // `ChecksumSourceInvalid`, `NoReleaseFound`,
     // `MissingAssetField`, `InvalidResponse`, `MissingField`, `InvalidHeader`,
-    // `InvalidAuthToken`, `Unauthorized`, `HttpStatus`, `InvalidAssetName`.
+    // `InvalidAuthToken`, `Unauthorized`, `HttpStatus`, `DownloadTooLarge`, `InvalidAssetName`.
     #[test]
     fn non_exhaustive_struct_variants_destructure_with_rest() {
         // `Internal` carries `message` + `source`; bind `message`, ignore the rest via `..`.
@@ -3086,6 +3091,18 @@ mod tests {
             assert_eq!(*status, 503);
         } else {
             panic!("expected HttpStatus");
+        }
+
+        // `DownloadTooLarge` is `#[non_exhaustive]`; `..` lets us read just `max_bytes`.
+        let dtl = Error::DownloadTooLarge {
+            url: "u".into(),
+            max_bytes: 8,
+            content_length: None,
+        };
+        if let Error::DownloadTooLarge { max_bytes, .. } = &dtl {
+            assert_eq!(*max_bytes, 8);
+        } else {
+            panic!("expected DownloadTooLarge");
         }
 
         // `InvalidAssetName` is `#[non_exhaustive]`; `..` lets us read just `name`.
@@ -3230,6 +3247,14 @@ mod tests {
                     reason: "no entry".into(),
                 },
                 "ChecksumSourceInvalidError:",
+            ),
+            (
+                Error::DownloadTooLarge {
+                    url: "https://host/a.tar.gz".into(),
+                    max_bytes: 1,
+                    content_length: None,
+                },
+                "DownloadTooLargeError:",
             ),
             (Error::NoReleaseFound { target: None }, "ReleaseError:"),
             (Error::missing_asset_field("f"), "ReleaseError:"),

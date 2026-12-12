@@ -835,8 +835,34 @@ slot, so the configured proxy replaces the env-var one. A client injected via `h
 separately the `checksum_from_asset` sums file. There is no cap by default. A download over the
 cap fails with [`Error::DownloadTooLarge`](crate::errors::Error::DownloadTooLarge), before anything
 is written when the `Content-Length` is already above it, and otherwise before the chunk that would
-cross it. Note that release-listing requests are not capped, and the cap bounds the archive, not
-what it extracts to. [`Download`](crate::Download) has the same setter for standalone downloads.
+cross it. Its `url` says which download it was. The variant is `#[non_exhaustive]`, so match it
+with `..`:
+
+```rust
+# #[cfg(feature = "github")]
+fn update() -> Result<(), Box<dyn std::error::Error>> {
+    let res = self_update::backends::github::Update::configure()
+        .repo_owner("jaemk")
+        .repo_name("self_update")
+        .bin_name("github")
+        .current_version(self_update::cargo_crate_version!())
+        .max_download_size(50 * 1024 * 1024)
+        .build()?
+        .update();
+    match res {
+        Err(self_update::Error::DownloadTooLarge { url, max_bytes, .. }) => {
+            eprintln!("{url} is over the {max_bytes} byte cap");
+        }
+        other => {
+            other?;
+        }
+    }
+    Ok(())
+}
+```
+
+Note that release-listing requests are not capped, and the cap bounds the archive, not what it
+extracts to. [`Download`](crate::Download) has the same setter for standalone downloads.
 
 ### Custom HTTP client
 
@@ -2388,6 +2414,10 @@ impl Download {
     /// exactly `max_bytes` is allowed. Both fail with [`Error::DownloadTooLarge`] and are not
     /// retried (`retries` covers only establishing the request).
     ///
+    /// On a mid-stream failure `dest` keeps the chunks written before it (at most `max_bytes`);
+    /// discard it. The updaters download into a temp dir that is removed, so a failed update
+    /// leaves nothing behind.
+    ///
     /// Note that the cap counts bytes as the HTTP client delivers them, so it bounds the archive,
     /// not what it extracts to.
     pub fn max_download_size(&mut self, max_bytes: u64) -> &mut Self {
@@ -3907,7 +3937,7 @@ mod tests {
     #[test]
     fn download_max_download_size_stops_body_running_past_its_content_length() {
         // A server that under-reports `Content-Length` passes the up-front check and is caught on
-        // the stream; the error keeps the advertised length and says the body ran past it.
+        // the stream; the error keeps the advertised length and says the server sent more.
         let (res, out) = capped_download(
             "https://nonroutable.invalid/big.bin",
             vec![0u8; 4096],
@@ -3926,12 +3956,55 @@ mod tests {
             ),
             "{err:?}"
         );
-        assert!(err.to_string().contains("ran past"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("more than its advertised Content-Length of 100"),
+            "{err}"
+        );
         assert!(
             out.len() <= 1024,
             "dest got {} bytes past a 1024 cap",
             out.len()
         );
+    }
+
+    #[test]
+    fn download_max_download_size_counts_across_chunks() {
+        // `download_to` reads through an 8 KiB `BufReader`, so a 10000-byte body arrives as an
+        // 8192-byte chunk then a 1808-byte one. The cap is checked on the running total before
+        // each write: chunks summing to exactly the cap pass, and a second chunk that would cross
+        // it is rejected with only the first chunk written.
+        let body = vec![5u8; 10_000];
+        let (res, out) = capped_download(
+            "https://nonroutable.invalid/two-chunks.bin",
+            body.clone(),
+            None,
+            10_000,
+        );
+        res.unwrap();
+        assert_eq!(
+            out, body,
+            "chunks summing to exactly the cap download in full"
+        );
+
+        let (res, out) = capped_download(
+            "https://nonroutable.invalid/two-chunks.bin",
+            body,
+            None,
+            9_000,
+        );
+        let err = res.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::DownloadTooLarge {
+                    max_bytes: 9_000,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(out.len(), 8192, "only the first chunk is written");
     }
 
     #[test]

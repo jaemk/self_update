@@ -817,8 +817,33 @@ slot, so the configured proxy replaces the env-var one. A client injected via `h
 separately the `checksum_from_asset` sums file. There is no cap by default. A download over the
 cap fails with [`Error::DownloadTooLarge`](crate::errors::Error::DownloadTooLarge), before anything
 is written when the `Content-Length` is already above it, and otherwise before the chunk that would
-cross it. Note that release-listing requests are not capped, and the cap bounds the archive, not
-what it extracts to. [`Download`](crate::Download) has the same setter for standalone downloads.
+cross it. Its `url` says which download it was. The variant is `#[non_exhaustive]`, so match it
+with `..`:
+
+```rust
+fn update() -> Result<(), Box<dyn std::error::Error>> {
+    let res = self_update::backends::github::Update::configure()
+        .repo_owner("jaemk")
+        .repo_name("self_update")
+        .bin_name("github")
+        .current_version(self_update::cargo_crate_version!())
+        .max_download_size(50 * 1024 * 1024)
+        .build()?
+        .update();
+    match res {
+        Err(self_update::Error::DownloadTooLarge { url, max_bytes, .. }) => {
+            eprintln!("{url} is over the {max_bytes} byte cap");
+        }
+        other => {
+            other?;
+        }
+    }
+    Ok(())
+}
+```
+
+Note that release-listing requests are not capped, and the cap bounds the archive, not what it
+extracts to. [`Download`](crate::Download) has the same setter for standalone downloads.
 
 ### Custom HTTP client
 
