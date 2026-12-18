@@ -2999,6 +2999,21 @@ mod tests {
     }
 
     #[test]
+    fn choose_latest_release_zero_major_prerelease_skips_minor_bump() {
+        // For a 0.x current version a minor bump is breaking, prerelease or not, so the newest
+        // compatible release is the patch bump, not the newer 0.3.0.
+        let chosen = choose_latest_release(
+            vec![rel("0.3.0"), rel("0.2.1")],
+            "0.2.0-alpha.1",
+            false,
+            UpdateStrategy::Compatible,
+        )
+        .unwrap()
+        .expect("a compatible newer release is chosen");
+        assert_eq!(chosen.version(), "0.2.1");
+    }
+
+    #[test]
     fn choose_latest_release_sorts_out_of_order_candidates() {
         // A source (e.g. a custom backend) that returns candidates in an arbitrary order must still
         // yield the newest compatible release — "newest" must not depend on caller ordering.
