@@ -47,8 +47,10 @@ pub fn bump_is_compatible(current: &str, other: &str) -> Result<bool> {
     let current = Version::parse(current)?;
     let other = Version::parse(other)?;
     Ok(if !current.pre.is_empty() {
+        // As in the release branches below, a minor bump is breaking while the major is 0.
         current.major == other.major
-            && ((other.minor > current.minor) || (current.minor == other.minor && other > current))
+            && ((current.major > 0 && other.minor > current.minor)
+                || (current.minor == other.minor && other > current))
     } else if other.major == 0 && current.major == 0 {
         current.minor == other.minor && other.patch > current.patch && other.pre.is_empty()
     } else if other.major > 0 {
@@ -122,6 +124,13 @@ mod test {
         assert!(bump_is_compatible("2.0.5-alpha.0", "2.0.5").unwrap());
         // A genuinely newer patch is compatible.
         assert!(bump_is_compatible("2.0.5-alpha.0", "2.0.6").unwrap());
+
+        // A 0.x prerelease follows the same rule as a 0.x release: a minor bump is breaking.
+        assert!(!bump_is_compatible("0.2.0-alpha.1", "0.3.0").unwrap());
+        assert!(!bump_is_compatible("0.2.0-alpha.1", "0.3.0-alpha.1").unwrap());
+        assert!(bump_is_compatible("0.2.0-alpha.1", "0.2.0").unwrap());
+        assert!(bump_is_compatible("0.2.0-alpha.1", "0.2.0-alpha.2").unwrap());
+        assert!(bump_is_compatible("0.2.0-alpha.1", "0.2.1").unwrap());
     }
 
     #[test]

@@ -24,7 +24,8 @@ on the parsed `Version` (`src/version.rs:bump_is_greater`). They take bare `&str
 - `bump_is_compatible(current, other)` (`src/version.rs:bump_is_compatible`) encodes the crate's
   own compatibility policy (caret-like, with special-casing when `current` is a
   prerelease and when both majors are 0); a compatible bump must not itself be a
-  prerelease except in the prerelease-current branch.
+  prerelease except in the prerelease-current branch. While the major is 0 a minor bump is
+  never compatible, whether or not `current` is a prerelease.
 - `bump_is_major` / `bump_is_minor` / `bump_is_patch` compare the corresponding
   numeric fields (`src/version.rs:bump_is_major`, `src/version.rs:bump_is_minor`,
   `src/version.rs:bump_is_patch`).

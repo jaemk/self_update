@@ -8,6 +8,12 @@
 
 ### Removed
 
+### Fixed
+- `version::bump_is_compatible` treated a minor bump from a `0.x` prerelease as compatible
+  (`0.2.0-alpha.1` -> `0.3.0`), although a minor bump is breaking for `0.x` releases
+  (`0.2.0` -> `0.3.0` is not compatible). Under `UpdateStrategy::Compatible` an update from a
+  `0.x` prerelease could therefore pick a breaking `0.(x+1)` release over a compatible patch release.
+
 ## [1.4.0]
 Additive over `1.3.4`: a download size cap on the `Update` builders and a typed error for it. No
 API breaks. One behavior change: a capped `Download` now reports `Error::DownloadTooLarge` instead
